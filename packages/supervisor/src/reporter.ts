@@ -1,9 +1,12 @@
 import { Effect, Layer, Option, ServiceMap } from "effect";
-import { type ExecutedTestPlan, TestReport } from "@expect/shared/models";
+import { type ExecutedTestPlan, type PullRequest, TestReport } from "@expect/shared/models";
 
 export class Reporter extends ServiceMap.Service<Reporter>()("@supervisor/Reporter", {
   make: Effect.gen(function* () {
-    const report = Effect.fn("Reporter.report")(function* (executed: ExecutedTestPlan) {
+    const report = Effect.fn("Reporter.report")(function* (
+      executed: ExecutedTestPlan,
+      pullRequest: Option.Option<PullRequest> = Option.none(),
+    ) {
       const failedSteps = executed.events.filter((event) => event._tag === "StepFailed");
       const completedSteps = executed.events.filter((event) => event._tag === "StepCompleted");
       const runFinished = executed.events.find((event) => event._tag === "RunFinished");
@@ -28,7 +31,7 @@ export class Reporter extends ServiceMap.Service<Reporter>()("@supervisor/Report
         ...executed,
         summary,
         screenshotPaths,
-        pullRequest: Option.none(),
+        pullRequest,
         testCoverageReport: executed.testCoverage,
       });
 

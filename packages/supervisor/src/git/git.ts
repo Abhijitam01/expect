@@ -390,6 +390,14 @@ export class Git extends ServiceMap.Service<Git>()("@supervisor/Git", {
       yield* fileSystem.writeFileString(fingerprintPath, fingerprint);
     });
 
+    // ── Push ────────────────────────────────────────────────────
+
+    const pushBranch = Effect.fn("Git.pushBranch")(function* (branchName: string) {
+      yield* Effect.annotateCurrentSpan({ branchName });
+      yield* raw({ args: ["push", "-u", "origin", branchName], operation: "push" });
+      yield* Effect.logInfo("Branch pushed to remote", { branchName });
+    });
+
     // ── State ─────────────────────────────────────────────────
 
     const getState = Effect.fn("Git.getState")(function* () {
@@ -454,6 +462,7 @@ export class Git extends ServiceMap.Service<Git>()("@supervisor/Git", {
       getRecentCommits,
       getCommitSummary,
       getState,
+      pushBranch,
       computeFingerprint,
       saveTestedFingerprint,
     } as const;

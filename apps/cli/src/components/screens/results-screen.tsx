@@ -213,6 +213,17 @@ export const ResultsScreen = ({
         </Box>
       )}
 
+      {Option.isSome(report.pullRequest) && (
+        <Box flexDirection="column" paddingX={1} marginTop={1}>
+          <Text color={COLORS.DIM}>
+            Pull Request:{" "}
+            <Text color={COLORS.PRIMARY} bold>
+              {report.pullRequest.value.url}
+            </Text>
+          </Text>
+        </Box>
+      )}
+
       {displayedReplayUrl && (
         <Box flexDirection="column" paddingX={1} marginTop={1}>
           <Text color={COLORS.DIM}>

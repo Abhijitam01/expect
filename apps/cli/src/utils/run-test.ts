@@ -1,6 +1,7 @@
-import { Config, Effect, Option, Schema, Stream } from "effect";
-import { type ChangesFor, CiResultOutput, CiStepResult } from "@expect/shared/models";
-import { Executor, ExecutedTestPlan, Reporter, Github } from "@expect/supervisor";
+import { Config, Effect, Match, Option, Schema, Stream } from "effect";
+import { type ChangesFor, CiResultOutput, CiStepResult, PullRequest } from "@expect/shared/models";
+import { Executor, ExecutedTestPlan, Reporter, Github, Git, TestReport } from "@expect/supervisor";
+import { buildPrDescription } from "./build-pr-description";
 import { Analytics } from "@expect/shared/observability";
 import type { AgentBackend } from "@expect/agent";
 import { ExpectTimeoutError } from "expect-sdk/effect";
@@ -25,6 +26,7 @@ interface HeadlessRunOptions {
   headed: boolean;
   ci: boolean;
   noCookies: boolean;
+  noPr: boolean;
   timeoutMs: Option.Option<number>;
   output: "text" | "json";
   baseUrl?: string;
@@ -204,17 +206,127 @@ export const runHeadless = (options: HeadlessRunOptions) =>
 
           const report = yield* reporter.report(finalExecuted);
 
-          const statuses = report.stepStatuses;
-          const passedCount = report.steps.filter(
+          const updatedReport = yield* Effect.gen(function* () {
+            if (options.noPr) {
+              yield* Effect.logInfo("PR creation skipped", { reason: "--no-pr flag" });
+              return report;
+            }
+
+            const currentBranch = finalExecuted.currentBranch;
+            if (!currentBranch) return report;
+
+            const mainBranch = Match.value(finalExecuted.changesFor).pipe(
+              Match.tagsExhaustive({
+                Branch: ({ mainBranch }) => mainBranch,
+                Changes: ({ mainBranch }) => mainBranch,
+                WorkingTree: () => undefined,
+                Commit: () => undefined,
+              }),
+            );
+
+            if (!mainBranch) {
+              yield* Effect.logInfo("PR creation skipped", {
+                reason: "no base branch for WorkingTree/Commit mode",
+              });
+              return report;
+            }
+
+            if (currentBranch === mainBranch) {
+              yield* Effect.logInfo("PR creation skipped", { reason: "on base branch" });
+              return report;
+            }
+
+            const github = yield* Github;
+            const cwd = process.cwd();
+
+            yield* Effect.logInfo("Looking up existing PR", { currentBranch });
+            const existingPr = yield* github.findPullRequest(cwd, {
+              _tag: "Branch",
+              branchName: currentBranch,
+            });
+
+            if (Option.isSome(existingPr)) {
+              yield* Effect.logInfo("Existing PR found, skipping creation", {
+                prNumber: existingPr.value.number,
+                prUrl: existingPr.value.url,
+              });
+              return new TestReport({ ...report, pullRequest: existingPr });
+            }
+
+            if (report.status !== "passed") {
+              yield* Effect.logInfo("PR creation skipped", { reason: "tests failed" });
+              return report;
+            }
+
+            const git = yield* Git;
+            yield* Effect.logInfo("Pushing branch to remote", { currentBranch });
+            yield* git.pushBranch(currentBranch);
+
+            const { title, body } = buildPrDescription(finalExecuted, report);
+            yield* Effect.logInfo("Creating pull request", { title, baseBranch: mainBranch });
+            const prUrl = yield* github.createPullRequest(cwd, {
+              title,
+              body,
+              base: mainBranch,
+            });
+
+            const pathSegments = new URL(prUrl).pathname.split("/").filter(Boolean);
+            const prNumber = parseInt(pathSegments[pathSegments.length - 1] ?? "0", 10);
+            if (Number.isNaN(prNumber)) {
+              yield* Effect.logWarning("Could not parse PR number from URL", { prUrl });
+            }
+            const pullRequest = new PullRequest({
+              number: Number.isNaN(prNumber) ? 0 : prNumber,
+              url: prUrl,
+              title,
+              headRefName: currentBranch,
+            });
+
+            if (!isJsonOutput) {
+              process.stdout.write(`\nPull request created: ${prUrl}\n`);
+            }
+
+            yield* Effect.logInfo("Pull request created", {
+              prNumber: pullRequest.number,
+              prUrl,
+            });
+            return new TestReport({ ...report, pullRequest: Option.some(pullRequest) });
+          }).pipe(
+            Effect.provide(Github.layer),
+            Effect.catchTag("GitError", (error) => {
+              if (!isJsonOutput) {
+                const branch = finalExecuted.currentBranch || "unknown";
+                process.stderr.write(
+                  `Warning: Failed to push branch '${branch}' to remote: ${error.message}. Push manually with \`git push -u origin ${branch}\`.\n`,
+                );
+              }
+              return Effect.succeed(report);
+            }),
+            Effect.catchTag("GitHubCommandError", (error) => {
+              if (!isJsonOutput) {
+                const cause = String(error.cause);
+                const message = cause.includes("ENOENT")
+                  ? "GitHub CLI (gh) is not installed. Install it from https://cli.github.com to enable auto PR creation."
+                  : cause.includes("not logged in")
+                    ? "Not authenticated with GitHub CLI. Run `gh auth login` to enable auto PR creation."
+                    : `PR creation failed: ${error.message}`;
+                process.stderr.write(`Warning: ${message}\n`);
+              }
+              return Effect.succeed(report);
+            }),
+          );
+
+          const statuses = updatedReport.stepStatuses;
+          const passedCount = updatedReport.steps.filter(
             (step) => statuses.get(step.id)?.status === "passed",
           ).length;
-          const failedCount = report.steps.filter(
+          const failedCount = updatedReport.steps.filter(
             (step) => statuses.get(step.id)?.status === "failed",
           ).length;
-          const skippedCount = report.steps.filter(
+          const skippedCount = updatedReport.steps.filter(
             (step) => statuses.get(step.id)?.status === "skipped",
           ).length;
-          const totalDurationMs = getTotalElapsedMs(report.steps);
+          const totalDurationMs = getTotalElapsedMs(updatedReport.steps);
 
           yield* analytics.capture("run:completed", {
             plan_id: finalExecuted.id ?? "direct",
@@ -263,7 +375,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
               passedCount,
               failedCount,
               skippedCount,
-              report.steps.length,
+              updatedReport.steps.length,
               totalDurationMs,
             );
             ciReporter.artifacts(
@@ -277,10 +389,10 @@ export const runHeadless = (options: HeadlessRunOptions) =>
           }
 
           if (isGitHubActions) {
-            yield* writeGhaOutputs(report.status, effectiveVideoPath, artifacts.replayPath);
+            yield* writeGhaOutputs(updatedReport.status, effectiveVideoPath, artifacts.replayPath);
             yield* writeGhaStepSummary(
-              report.toPlainText,
-              report.status,
+              updatedReport.toPlainText,
+              updatedReport.status,
               effectiveVideoPath,
               artifacts.replayPath,
             );
@@ -291,17 +403,19 @@ export const runHeadless = (options: HeadlessRunOptions) =>
               const currentBranch = finalExecuted.currentBranch;
               if (!currentBranch) return;
 
-              const pullRequest = yield* github.findPullRequest(cwd, {
-                _tag: "Branch",
-                branchName: currentBranch,
-              });
+              const pullRequest = Option.isSome(updatedReport.pullRequest)
+                ? updatedReport.pullRequest
+                : yield* github.findPullRequest(cwd, {
+                    _tag: "Branch",
+                    branchName: currentBranch,
+                  });
               if (Option.isNone(pullRequest)) return;
 
-              const statusEmoji = report.status === "passed" ? "\u2705" : "\u274c";
-              const statusLabel = report.status === "passed" ? "Passed" : "Failed";
+              const statusEmoji = updatedReport.status === "passed" ? "\u2705" : "\u274c";
+              const statusLabel = updatedReport.status === "passed" ? "Passed" : "Failed";
               const escapeTableCell = (text: string) =>
                 text.replace(/\|/g, "\\|").replace(/\n/g, " ");
-              const stepRows = report.steps
+              const stepRows = updatedReport.steps
                 .map((step) => {
                   const entry = statuses.get(step.id);
                   const stepStatus = entry?.status ?? "not-run";
@@ -328,7 +442,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
                 ? `\n**Video:** see workflow artifacts\n`
                 : "";
 
-              const maxBacktickRun = (report.toPlainText.match(/`+/g) ?? []).reduce(
+              const maxBacktickRun = (updatedReport.toPlainText.match(/`+/g) ?? []).reduce(
                 (max, run) => Math.max(max, run.length),
                 2,
               );
@@ -338,7 +452,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
                 COMMENT_MARKER,
                 `## expect test results`,
                 "",
-                `**${statusEmoji} ${statusLabel}** \u2014 ${report.steps.length} step${report.steps.length === 1 ? "" : "s"} in ${formatElapsedTime(totalDurationMs)}`,
+                `**${statusEmoji} ${statusLabel}** \u2014 ${updatedReport.steps.length} step${updatedReport.steps.length === 1 ? "" : "s"} in ${formatElapsedTime(totalDurationMs)}`,
                 "",
                 "| Step | Status | Time |",
                 "|------|--------|------|",
@@ -347,7 +461,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
                 "<details><summary>Full output</summary>",
                 "",
                 fence,
-                report.toPlainText,
+                updatedReport.toPlainText,
                 fence,
                 "",
                 "</details>",
@@ -363,7 +477,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
           }
 
           if (isJsonOutput) {
-            const stepResults = report.steps.map((step) => {
+            const stepResults = updatedReport.steps.map((step) => {
               const entry = statuses.get(step.id);
               const stepStatus = entry?.status ?? ("not-run" as const);
               const elapsed = getStepElapsedMs(step);
@@ -377,12 +491,12 @@ export const runHeadless = (options: HeadlessRunOptions) =>
 
             const summaryParts = [`${passedCount} passed`, `${failedCount} failed`];
             if (skippedCount > 0) summaryParts.push(`${skippedCount} skipped`);
-            const summaryText = `${summaryParts.join(", ")} out of ${report.steps.length} step${report.steps.length === 1 ? "" : "s"}`;
+            const summaryText = `${summaryParts.join(", ")} out of ${updatedReport.steps.length} step${updatedReport.steps.length === 1 ? "" : "s"}`;
 
             const resultOutput = new CiResultOutput({
               version: VERSION,
-              status: report.status,
-              title: report.title,
+              status: updatedReport.status,
+              title: updatedReport.title,
               duration_ms: totalDurationMs,
               steps: stepResults,
               artifacts: {
@@ -404,7 +518,7 @@ export const runHeadless = (options: HeadlessRunOptions) =>
           }
 
           yield* Effect.promise(() => playSound());
-          return report.status;
+          return updatedReport.status;
         }).pipe(Effect.provide(layerCli({ verbose: options.verbose, agent: options.agent }))),
       ),
     ),
