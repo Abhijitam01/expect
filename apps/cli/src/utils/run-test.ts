@@ -224,6 +224,13 @@ export const runHeadless = (options: HeadlessRunOptions) =>
               }),
             );
 
+            if (!mainBranch) {
+              yield* Effect.logInfo("PR creation skipped", {
+                reason: "no base branch for WorkingTree/Commit mode",
+              });
+              return report;
+            }
+
             if (currentBranch === mainBranch) {
               yield* Effect.logInfo("PR creation skipped", { reason: "on base branch" });
               return report;

@@ -1,6 +1,14 @@
 import { Effect, Option, Stream } from "effect";
 import * as Atom from "effect/unstable/reactivity/Atom";
-import { ExecutedTestPlan, Executor, Git, Github, Reporter, TestReport, type ExecuteOptions } from "@expect/supervisor";
+import {
+  ExecutedTestPlan,
+  Executor,
+  Git,
+  Github,
+  Reporter,
+  TestReport,
+  type ExecuteOptions,
+} from "@expect/supervisor";
 import { Analytics } from "@expect/shared/observability";
 import type { AgentBackend } from "@expect/agent";
 import type { AcpConfigOption } from "@expect/shared/models";

@@ -150,9 +150,7 @@ describe("buildPrDescription", () => {
 
   describe("body", () => {
     it("includes file stats section", () => {
-      const fileStats = [
-        new FileStat({ relativePath: "src/app.ts", added: 10, removed: 2 }),
-      ];
+      const fileStats = [new FileStat({ relativePath: "src/app.ts", added: 10, removed: 2 })];
       const { executed, report } = makeReport({ fileStats });
       const result = buildPrDescription(executed, report);
 
