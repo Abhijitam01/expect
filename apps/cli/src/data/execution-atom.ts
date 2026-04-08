@@ -1,9 +1,9 @@
 import { Effect, Option, Stream } from "effect";
 import * as Atom from "effect/unstable/reactivity/Atom";
-import { ExecutedTestPlan, Executor, Git, Reporter, type ExecuteOptions } from "@expect/supervisor";
+import { ExecutedTestPlan, Executor, Git, Github, Reporter, TestReport, type ExecuteOptions } from "@expect/supervisor";
 import { Analytics } from "@expect/shared/observability";
 import type { AgentBackend } from "@expect/agent";
-import type { AcpConfigOption, TestReport } from "@expect/shared/models";
+import type { AcpConfigOption } from "@expect/shared/models";
 import { cliAtomRuntime } from "./runtime";
 import { stripUndefinedRequirement } from "../utils/strip-undefined-requirement";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -143,7 +143,34 @@ const executeCore = (input: ExecuteInput) =>
 
     yield* syncReplayProxy(replayUrl, liveViewUrl, artifacts.replaySessionPath, finalExecuted);
 
-    const report = yield* reporter.report(finalExecuted);
+    const baseReport = yield* reporter.report(finalExecuted);
+
+    const report = yield* Effect.gen(function* () {
+      const currentBranch = finalExecuted.currentBranch;
+      if (!currentBranch) return baseReport;
+
+      const github = yield* Github;
+      const cwd = process.cwd();
+      const existingPr = yield* github.findPullRequest(cwd, {
+        _tag: "Branch",
+        branchName: currentBranch,
+      });
+
+      if (Option.isSome(existingPr)) {
+        yield* Effect.logInfo("Existing PR found", {
+          prNumber: existingPr.value.number,
+        });
+        return new TestReport({
+          ...baseReport,
+          pullRequest: existingPr,
+        });
+      }
+
+      return baseReport;
+    }).pipe(
+      Effect.provide(Github.layer),
+      Effect.catchTag("GitHubCommandError", () => Effect.succeed(baseReport)),
+    );
 
     const passedCount = report.steps.filter(
       (step) => report.stepStatuses.get(step.id)?.status === "passed",

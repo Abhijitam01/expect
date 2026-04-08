@@ -43,6 +43,7 @@ interface CommanderOpts {
   verbose?: boolean;
   headed?: boolean;
   noCookies?: boolean;
+  noPr?: boolean;
   replayHost?: string;
   ci?: boolean;
   timeout?: number;
@@ -69,6 +70,7 @@ const program = new Command()
   .option("--ci", "force CI mode: headless, no cookies, auto-yes, 30-minute timeout")
   .option("--timeout <ms>", "execution timeout in milliseconds", parseInt)
   .option("--output <format>", "output format: text (default) or json")
+  .option("--no-pr", "skip automatic pull request creation after tests pass")
   .option("-u, --url <urls...>", "base URL(s) for the dev server (skips port picker)")
   .option("--replay-host <url>", "website host for live replay viewer", "https://expect.dev")
   .addHelpText(
@@ -122,6 +124,7 @@ const runHeadlessForTarget = async (target: Target, opts: CommanderOpts) => {
     headed: ciMode ? false : (opts.headed ?? false),
     ci: ciMode,
     noCookies: opts.noCookies ?? ciMode,
+    noPr: opts.noPr ?? false,
     timeoutMs,
     output: opts.output ?? "text",
     baseUrl: opts.url?.join(", "),
